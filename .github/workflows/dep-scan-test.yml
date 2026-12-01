@@ -14,4 +14,4 @@ permissions:
 jobs:
   dependency-scan:
     name: Dependency Scan
-    uses: ticgal-pruebas/.github-private/.github/workflows/web_dependency-scan.yml@develop
+    uses: ./.github/workflows/web_dependency-scan.yml
