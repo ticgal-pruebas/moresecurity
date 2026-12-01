@@ -1,0 +1,17 @@
+name: Dep scan test (caller)
+
+# Caller de PRUEBAS: invoca el workflow reutilizable de la copia
+# ticgal-pruebas/.github-private. Cambiar @develop por la rama del fix a probar.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-scan:
+    name: Dependency Scan
+    uses: ticgal-pruebas/.github-private/.github/workflows/web_dependency-scan.yml@develop
