@@ -5,6 +5,8 @@ name: Dep scan test (caller)
 
 on:
   workflow_dispatch:
+  push:
+    branches: ['fix/**']
   pull_request:
     types: [opened, reopened, synchronize]
 
