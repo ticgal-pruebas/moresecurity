@@ -96,6 +96,7 @@ HAD_OLD=0       # a previous version of the plugin directory existed
 SWAPPED=0       # the new directory is in place
 BEFORE=""       # "<version>|<state>" before the deployment, empty = unknown to GLPI
 DONE=0
+STEP="preflight"  # human readable name of the step in progress, shown when something fails
 
 # True when GLPI had no installed copy of the plugin (nothing to preserve).
 is_fresh_state() {
@@ -111,10 +112,10 @@ cleanup() {
 rollback() {
   trap - ERR
   set +e
-  warn "Deployment of $PLUGIN $VERSION FAILED at: $2 (line $1)."
+  warn "Deployment of $PLUGIN $VERSION FAILED during: $STEP (command: $2, line $1)."
   if [ "$SWAPPED" = 0 ]; then
     warn "It failed before touching the plugin directory: nothing to restore."
-    summary "### Deployment of \`$PLUGIN\` $VERSION to PRE: FAILED, nothing was changed"
+    summary "### Deployment of \`$PLUGIN\` $VERSION to PRE: FAILED during $STEP, nothing was changed"
     cleanup
     exit 1
   fi
@@ -163,7 +164,7 @@ rollback() {
       fi
     fi
   fi
-  summary "### Deployment of \`$PLUGIN\` $VERSION to PRE: FAILED, previous situation restored"
+  summary "### Deployment of \`$PLUGIN\` $VERSION to PRE: FAILED during $STEP, previous situation restored"
   cleanup
   exit 1
 }
@@ -180,6 +181,7 @@ log "Target GLPI: $GLPI_VERSION"
 BEFORE="$(plugin_info)" || { echo "::error::plugin:list failed. Check PRE_CONSOLE_CMD and the GLPI installation."; exit 1; }
 log "State before: ${BEFORE:-<unknown to GLPI>}"
 
+STEP="extracting the package"
 mkdir "$STAGE"
 tar xjf "$PACKAGE" -C "$STAGE"
 [ -f "$STAGE/$PLUGIN/setup.php" ] && [ -f "$STAGE/$PLUGIN/hook.php" ] \
@@ -198,6 +200,7 @@ if [ -n "$MAX" ] && [ "$(printf '%s\n%s\n' "$MAX" "$GLPI_VERSION" | sort -V | he
 fi
 
 # ------------------------------------------------------------------- deploy --
+STEP="replacing the plugin files"
 # SWAPPED/HAD_OLD are raised right after the first rename that touches the plugin,
 # so a failure between the two renames can still be rolled back.
 if [ -e "$TARGET" ]; then mv "$TARGET" "$OLD"; HAD_OLD=1; SWAPPED=1; fi
@@ -206,10 +209,12 @@ mv "$STAGE/$PLUGIN" "$TARGET"
 log "New files in place."
 
 if [ -n "${PRE_AFTER_EXTRACT_CMD:-}" ]; then
+  STEP="PRE_AFTER_EXTRACT_CMD"
   log "Running PRE_AFTER_EXTRACT_CMD"
   PLUGIN_DIR="$TARGET" bash -c "$PRE_AFTER_EXTRACT_CMD"
 fi
 
+STEP="plugin:install"
 if is_fresh_state "$BEFORE"; then
   log "plugin:install (new installation)"
   console plugin:install "${INSTALL_ARGS[@]}" "$PLUGIN"
@@ -224,21 +229,25 @@ fi
 
 NOW="$(plugin_info)"
 if [ "$(state_of "$NOW")" != "Enabled" ]; then
+  STEP="plugin:activate"
   log "plugin:activate"
   console plugin:activate "$PLUGIN"
 fi
 
 # ------------------------------------------------------------------- verify --
+STEP="verification (state, version and console)"
 NOW="$(plugin_info)"
 [ "$(state_of "$NOW")" = "Enabled" ] || { echo "::error::$PLUGIN is not enabled after the deployment (state: '$(state_of "$NOW")')"; false; }
 [ "$(version_of "$NOW")" = "$VERSION" ] || { echo "::error::GLPI reports version '$(version_of "$NOW")', expected '$VERSION'"; false; }
 console --version >/dev/null 2>&1 || { echo "::error::The GLPI console fails with the new plugin"; false; }
 
 if [ -n "${PRE_AFTER_DEPLOY_CMD:-}" ]; then
+  STEP="PRE_AFTER_DEPLOY_CMD"
   log "Running PRE_AFTER_DEPLOY_CMD"
   PLUGIN_DIR="$TARGET" bash -c "$PRE_AFTER_DEPLOY_CMD"
 fi
 if [ -n "${PRE_HEALTHCHECK_URL:-}" ]; then
+  STEP="health check"
   log "Health check: $PRE_HEALTHCHECK_URL"
   code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "$PRE_HEALTHCHECK_URL" || true)"
   case "$code" in 2??|3??) log "Health check OK ($code)" ;; *) echo "::error::Health check answered $code"; false ;; esac
