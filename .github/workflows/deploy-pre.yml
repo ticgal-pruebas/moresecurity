@@ -1,0 +1,164 @@
+name: Deploy to PRE
+
+# When a pull request is merged into `develop`, builds the plugin package (the
+# same tools/make_release.sh used by the release workflow) and deploys it to the
+# PRE GLPI: extract, install/update, activate and verify. If anything fails PRE
+# is left exactly as it was.
+#
+# The same file works for every plugin. Settings live in repository or
+# organization VARIABLES (nothing sensitive goes here):
+#   PRE_PLUGINS_DIR      absolute path of the plugins directory of PRE, on the runner   [required]
+#   PRE_CONSOLE_CMD      command that runs GLPI's console as the web user               [required]
+#                        e.g. sudo -n -u www-data php /var/www/glpi/bin/console
+#   PRE_RUNS_ON          runner labels as JSON, default ["self-hosted"]
+#   PRE_GLPI_USER, PRE_AFTER_EXTRACT_CMD, PRE_AFTER_DEPLOY_CMD, PRE_HEALTHCHECK_URL,
+#   PRE_LOCK_FILE        optional, see .github/scripts/pre-deploy.sh
+# Without PRE_PLUGINS_DIR and PRE_CONSOLE_CMD the workflow does nothing.
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-pre-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Build the package
+    # Only merged PRs coming from this very repository (never a fork)
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.PRE_PLUGINS_DIR != '' && vars.PRE_CONSOLE_CMD != ''
+    runs-on: ubuntu-latest
+    outputs:
+      plugin: ${{ steps.meta.outputs.plugin }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout merge commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          path: src
+
+      - name: Read plugin metadata
+        id: meta
+        working-directory: src
+        run: |
+          set -euo pipefail
+          # The plugin key is the one declared in setup.php (PLUGIN_<KEY>_VERSION),
+          # not the repository name (e.g. repo "one-timesecret" -> key "onetimesecret").
+          plugin=$(grep -oP "define\('PLUGIN_\K[A-Z0-9_]+(?=_VERSION')" setup.php | head -n1 | tr '[:upper:]' '[:lower:]' || true)
+          if [ -z "$plugin" ]; then
+            echo "::error::Could not find PLUGIN_<KEY>_VERSION in setup.php"
+            exit 1
+          fi
+          const_name="PLUGIN_$(echo "$plugin" | tr '[:lower:]' '[:upper:]')_VERSION"
+          version=$(grep -oP "define\('${const_name}',\s*'\K[^']+" setup.php | head -n1)
+          if ! echo "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
+            echo "::error::Version '$version' is not valid (use MAJOR.MINOR.PATCH-prerelease)"
+            exit 1
+          fi
+          # develop only carries pre-releases (betas); releases belong to main.
+          case "$version" in
+            *-*) ;;
+            *) echo "::error::Version '$version' is a final release. develop only accepts pre-release versions (e.g. 1.2.0-beta.1); final releases go to main."; exit 1 ;;
+          esac
+          echo "plugin=$plugin"   >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Plugin $plugin $version"
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          tools: composer:v2
+          coverage: none
+
+      - name: Build package
+        env:
+          PLUGIN: ${{ steps.meta.outputs.plugin }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          # make_release.sh names the package after the plugin FOLDER, which must be the plugin key.
+          mv src "$PLUGIN"
+          cd "$PLUGIN"
+          # Reuse the project's own packaging script so CI and manual releases match.
+          bash tools/make_release.sh "$VERSION" < /dev/null
+          file="/tmp/glpi-${PLUGIN}-${VERSION}.tar.bz2"
+          test -s "$file"
+          mkdir -p "$RUNNER_TEMP/dist"
+          mv "$file" "$RUNNER_TEMP/dist/"
+          (cd "$RUNNER_TEMP/dist" && sha256sum "$(basename "$file")" > "$(basename "$file").sha256")
+          # make_release.sh does not fail when composer fails, so verify the content.
+          listing="$RUNNER_TEMP/package-listing.txt"
+          tar tjf "$RUNNER_TEMP/dist/$(basename "$file")" > "$listing"
+          for required in "${PLUGIN}/setup.php" "${PLUGIN}/hook.php"; do
+            grep -qx "$required" "$listing" || { echo "::error::Package is missing $required"; exit 1; }
+          done
+          if grep -q '^[^/]*/composer.json$' "$listing"; then
+            grep -Eq "^${PLUGIN}/(public/)?vendor/autoload.php$" "$listing" \
+              || { echo "::error::Package has no vendor/autoload.php (composer install failed?)"; exit 1; }
+          fi
+          if grep -Eq "^${PLUGIN}/(\.github|tools|docs|tests)(/|$)|/phpunit/|^${PLUGIN}/\.gitleaks\.toml$" "$listing"; then
+            echo "::error::Package contains development files"
+            grep -E "^${PLUGIN}/(\.github|tools|docs|tests)(/|$)" "$listing" | head
+            exit 1
+          fi
+          ls -l "$RUNNER_TEMP/dist"; wc -l "$listing"
+
+      - name: Keep the package for the deploy job
+        uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    name: Deploy to PRE
+    needs: package
+    # Runs on a self-hosted runner that can reach the PRE plugins directory and its GLPI console.
+    runs-on: ${{ fromJSON(vars.PRE_RUNS_ON || '["self-hosted"]') }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout deploy script (merged code, only .github/scripts)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: true
+          path: scripts
+
+      - name: Download package
+        uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - name: Verify the package checksum
+        working-directory: ${{ runner.temp }}/package
+        run: sha256sum -c ./*.sha256
+
+      - name: Deploy to PRE
+        env:
+          PLUGIN: ${{ needs.package.outputs.plugin }}
+          VERSION: ${{ needs.package.outputs.version }}
+          PRE_PLUGINS_DIR: ${{ vars.PRE_PLUGINS_DIR }}
+          PRE_CONSOLE_CMD: ${{ vars.PRE_CONSOLE_CMD }}
+          PRE_GLPI_USER: ${{ vars.PRE_GLPI_USER }}
+          PRE_AFTER_EXTRACT_CMD: ${{ vars.PRE_AFTER_EXTRACT_CMD }}
+          PRE_AFTER_DEPLOY_CMD: ${{ vars.PRE_AFTER_DEPLOY_CMD }}
+          PRE_HEALTHCHECK_URL: ${{ vars.PRE_HEALTHCHECK_URL }}
+          PRE_LOCK_FILE: ${{ vars.PRE_LOCK_FILE }}
+        run: |
+          set -euo pipefail
+          export PACKAGE="$RUNNER_TEMP/package/glpi-${PLUGIN}-${VERSION}.tar.bz2"
+          bash scripts/.github/scripts/pre-deploy.sh
